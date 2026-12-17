@@ -28,10 +28,12 @@ if [ -n "$INTO" ]; then
   DEST="$INTO/ai-team"
   mkdir -p "$DEST"
   if command -v rsync >/dev/null 2>&1; then
-    rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '.orchestra' "$TOOL_DIR/" "$DEST/"
+    rsync -a --exclude '.git' --exclude '__pycache__' --exclude '*.pyc' --exclude '.orchestra' "$TOOL_DIR/" "$DEST/"
   else
     cp -R "$TOOL_DIR/." "$DEST/"
+    rm -rf "$DEST/.git"
     find "$DEST" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+    find "$DEST" -name '*.pyc' -delete 2>/dev/null || true
   fi
   chmod 755 "$DEST/lead.sh" "$DEST/orchestra.py" "$DEST/mock_lead.py" 2>/dev/null || true
   [ -e "$INTO/lead.sh" ] || ln -s ai-team/lead.sh "$INTO/lead.sh"

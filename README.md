@@ -33,6 +33,32 @@ cd ../OtherRepo && ./ai-team/install.sh
 Yêu cầu: `git`, `python3`, ít nhất một CLI agent đã đăng nhập
 (`copilot`, `claude`, `codex`, `gemini`, `opencode`, `kiro-cli`).
 
+### Dùng như repo GitHub độc lập
+
+Đẩy **nội dung thư mục `ai-team/`** lên một repo riêng (repo root chứa `orchestra.py`, `lead.sh`,
+`agents/`, …). Sau đó có 2 cách dùng:
+
+```bash
+# Cách 1 (khuyến nghị): clone tool ra ngoài rồi cài vào repo đích
+git clone <url-ai-team> ~/tools/ai-team
+cd /path/to/target
+~/tools/ai-team/install.sh --into .
+
+# Cách 2: dùng như git submodule của repo đích
+cd /path/to/target
+git submodule add <url-ai-team> ai-team
+./ai-team/install.sh
+```
+
+`install.sh --into` **không copy `.git`**, nên repo đích nhận `ai-team/` dạng file thường,
+không bị lỗi embedded git repository. Bản copy trong repo đích độc lập với repo tool;
+muốn cập nhật thì pull repo tool rồi chạy lại `install.sh --into .` (không `--force` thì
+`orchestra.rules.json` đang có được giữ nguyên).
+
+Có thể gọi trực tiếp `~/tools/ai-team/lead.sh` khi đang đứng trong repo đích (không cần copy),
+nhưng cách khuyến nghị vẫn là `install.sh --into` để đường dẫn tool trong whitelist của Lead
+luôn ổn định.
+
 `install.sh` sẽ:
 
 1. Copy `ai-team/` (khi dùng `--into`).
