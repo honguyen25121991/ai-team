@@ -194,8 +194,10 @@ ai-team/orchestra.py check  .orchestra/plans/plan.json --strict
 ai-team/orchestra.py run    .orchestra/plans/plan.json --detach
 ai-team/orchestra.py status --wait 60
 ai-team/orchestra.py runs
+ai-team/orchestra.py resume          # chạy tiếp run chưa xong gần nhất
 ai-team/orchestra.py report
 ai-team/orchestra.py prune --yes
+ai-team/orchestra.py scan            # quét secret trong file git track
 ```
 
 `run` yêu cầu **cây làm việc sạch**. Nếu đang có thay đổi chưa commit:
@@ -279,6 +281,9 @@ Orchestra kiểm tra diff của từng task:
 | `budget.thresholds` | Mốc cảnh báo, mặc định 50/70/90% |
 | `budget.on_exceed` | `warn` = chỉ cảnh báo; `stop` = không khởi chạy task mới |
 | `quota_patterns` | Regex nhận diện CLI hết quota; `[]` dùng bộ mặc định |
+| `fallback.agents` | Danh sách (hoặc map theo vai trò) agent dự phòng khi CLI hết quota; `[]` = tắt |
+| `budget.pricing` | Giá token để tính chi phí ước tính: `per_mtok_input`, `per_mtok_output`, `per_mtok_blended`, `currency` |
+| `enforce.sandbox` | Tùy chọn bọc argv worker (`cmd`) và lọc env (`strip_env`, `set_env`) |
 | `opencode` / `kiro_cli` | Model/agent/extra_args cho 2 CLI tương ứng |
 
 ### 6.2 `must_pass` phải là test thật
@@ -316,11 +321,15 @@ Nếu repo không cần cài dependency, để chuỗi rỗng.
 | `orchestra.py check plan.json --strict` | Kiểm plan; cảnh báo cũng là lỗi |
 | `orchestra.py run plan.json` | Chạy plan |
 | `orchestra.py run plan.json --detach` | Chạy nền |
-| `orchestra.py status --wait 60` | Theo dõi run mới nhất |
+| `orchestra.py status --wait 60` | Theo dõi run mới nhất (kèm thời gian, chi phí) |
 | `orchestra.py runs` | Liệt kê các run |
+| `orchestra.py resume [RUN]` | Chạy tiếp các task chưa xong của run (mặc định run chưa done gần nhất) |
 | `orchestra.py report` | Dựng lại `report.html` |
 | `orchestra.py prune --yes` | Dọn worktree của run đã xong |
 | `orchestra.py prune --yes --branches` | Dọn thêm nhánh đã merge |
+| `orchestra.py scan [paths...]` | Quét secret trong file git track (exit 1 nếu có) |
+
+Mỗi repo chỉ chạy một `run` tại một thời điểm: `.orchestra/lock` giữ `pid` + `run`; `run`/`resume` khác sẽ từ chối tới khi run kia xong (khóa của pid đã chết được tự động coi là hết hạn).
 
 ### 7.1 Plan JSON tối thiểu
 
@@ -374,7 +383,7 @@ Tùy chọn hữu ích khi `run`:
 .orchestra/<run>/
   plan.json        plan đã dùng
   rules.json       rules hiệu lực
-  status.json      trạng thái từng task, token, quota
+  status.json      trạng thái từng task, token, thời gian, chi phí, quota
   log-<task>.txt   prompt + output + lỗi từng task
   log-_final.txt   must_pass chạy trên nhánh final
   report.html      báo cáo
@@ -382,7 +391,23 @@ Tùy chọn hữu ích khi `run`:
   quota.log        log hết quota (nếu có)
 ```
 
-`.orchestra/last.log` là log của lần chạy nền. Toàn bộ `.orchestra/` được thêm vào `.git/info/exclude`.
+`.orchestra/last.log` là log của lần chạy nền; `.orchestra/lock` là khóa chống chạy song song. Toàn bộ `.orchestra/` được thêm vào `.git/info/exclude`.
+
+Trong `status.json`:
+
+- run: `base`, `branch`, `elapsed_s`, `finished_at`, `budget.cost`, `budget.cost_currency`, `quota_hits`.
+- task: `started_at`, `duration_s`, `tokens`, `cost` (nếu có giá), `agent`, `fallbacks`, `attempts`, `quota`, `violations`.
+
+Chạy tiếp run lỗi/bị chặn:
+
+```bash
+ai-team/orchestra.py resume <run>
+```
+
+- Task đã `done` được giữ nguyên (lấy từ nhánh `final`; nếu chưa có nhánh `final` thì gộp các nhánh `orch/<run>/<task>` vào base mới `orch/<new>/seed`).
+- Chỉ các task `failed`/`blocked`/`skipped`/chưa chạy được giao lại, trong run mới.
+- `resume` dùng `orchestra.rules.json` hiện tại, nên có thể đổi `role_agents` trước khi resume.
+- Run cũ không lưu `base` và chưa có nhánh `final` thì không resume được — chạy lại plan với `--base HEAD`.
 
 ### Trạng thái run
 
@@ -437,21 +462,45 @@ ai-team/orchestra.py prune --yes --branches
 - Trần mỗi task: `budget.max_tokens_per_task` (mặc định `300.000`).
 - Cảnh báo ở 50/70/90%.
 - Token của worker là **ước lượng** từ output CLI, không phải số tính tiền chính xác.
+- Thời gian từng task (`duration_s`) và cả run (`elapsed_s`) được ghi trong `status.json` và hiển thị ở `status`/`report.html`.
+- Chi phí ước tính (nếu khai `budget.pricing`):
+
+```json
+"pricing": {
+  "currency": "USD",
+  "per_mtok_input": 0.5,
+  "per_mtok_output": 1.5,
+  "per_mtok_blended": 1.0
+}
+```
+
+  `per_mtok_input/output` dùng khi CLI trả usage tách input/output (vd `claude` JSON); `per_mtok_blended` dùng cho token chỉ có tổng (copilot/opencode/kiro). Để `0` = không tính tiền.
 
 ### Hết quota
 
 Khi CLI báo hết quota/hạn mức:
 
-- task chuyển `blocked`;
-- ghi `quota_hits` trong `status.json`, `quota.log`;
-- `status` in `⚠ HẾT QUOTA — BÁO LEAD`;
-- orchestra **không retry cùng agent**.
+- orchestra ghi nhận vào `quota_hits`/`quota.log` và **không retry cùng agent**;
+- nếu `fallback.agents` có agent khác, task tự chuyển sang agent dự phòng kế tiếp;
+- nếu không còn agent dự phòng, task chuyển `blocked`;
+- `status`/`report.html` in `⚠ HẾT QUOTA — BÁO LEAD`.
 
-Cách xử lý:
+Cấu hình fallback:
+
+```json
+"fallback": {
+  "enabled": true,
+  "agents": ["opencode", "kiro-cli", "copilot"]
+}
+```
+
+`agents` có thể là danh sách dùng chung hoặc map theo vai trò, ví dụ `{"dev": ["opencode"], "tester": ["copilot"]}`.
+
+Cách xử lý khi bị chặn:
 
 1. Đọc `quota_hits` để biết agent/task bị chặn.
-2. Nếu còn CLI khác, lập plan bổ sung chỉ gồm task lỗi và ghi `"agent": "<cli-khác>"` trong task.
-3. Chạy với `--base orch/<run>/final` để giữ kết quả đã xong.
+2. Đổi `role_agents` hoặc ghi `"agent": "<cli-khác>"` cho task, hoặc nạp thêm quota/đăng nhập lại.
+3. Chạy `orchestra.py resume` (không cần lập plan mới) — task đã done được giữ nguyên.
 4. Không dùng lại agent vừa hết quota cho task đó.
 
 ---
@@ -463,8 +512,22 @@ Cách xử lý:
 - Worker CLI chạy **auto-approve tool**. Orchestra kiểm tra **sau khi worker chạy**, không phải sandbox trước.
 - Chỉ nên chạy trên repo tin cậy.
 - Giữ `.env`, khóa SSH, chứng chỉ trong `forbidden_paths`.
+- Diff của worker được quét secret (private key, AWS key, GitHub/Slack/Google token...) trước khi merge.
+- Quét toàn repo trước khi commit/push: `ai-team/orchestra.py scan` (có thể gắn vào pre-commit hoặc CI).
 - Kiểm tra `report.html` và diff trước khi merge.
-- Với repo không tin cậy, nên chạy trong container/VM.
+- Với repo không tin cậy, nên chạy trong container/VM, hoặc bật sandbox tùy chọn:
+
+```json
+"enforce": {
+  "sandbox": {
+    "cmd": "sandbox-exec -p <profile>",
+    "strip_env": ["AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN"],
+    "set_env": {}
+  }
+}
+```
+
+  `cmd` được ghép trước argv của CLI worker; `strip_env` xóa biến môi trường khỏi tiến trình con; `set_env` thêm biến. Đây là lớp bọc tùy chọn — hãy kiểm tra CLI agent vẫn đăng nhập được sau khi lọc env.
 - Log có thể chứa prompt/output; không commit log chứa secret.
 
 ---
@@ -575,6 +638,36 @@ Nếu process đã chết, `status` sẽ báo `crashed`. Dọn bằng:
 ai-team/orchestra.py prune --yes
 ```
 
+### `run`/`resume` báo repo đang có run khác
+
+```bash
+cat .orchestra/lock
+```
+
+Khóa chứa `pid` + `run` đang chạy. Đợi run đó xong, hoặc nếu chắc chắn tiến trình đã chết (kiểm tra `ps -p <pid>`), chạy lại lệnh — khóa của pid chết sẽ tự bị thay thế. Có thể xóa tay `.orchestra/lock` khi không còn tiến trình nào.
+
+### Chạy tiếp run lỗi / bị chặn
+
+```bash
+# xem run chưa xong gần nhất
+ai-team/orchestra.py runs
+# đổi role_agents nếu cần, rồi:
+ai-team/orchestra.py resume
+# hoặc chỉ định run:
+ai-team/orchestra.py resume <run>
+```
+
+Task đã `done` được giữ nguyên; chỉ task lỗi/chưa chạy được chạy lại trong run mới.
+
+### Phát hiện secret trong repo
+
+```bash
+ai-team/orchestra.py scan
+ai-team/orchestra.py scan src/ config.js
+```
+
+Xóa/đổi khoá, thêm file vào `.gitignore`, và cân nhắc xoá secret khỏi lịch sử git nếu đã lỡ commit.
+
 ### Merge conflict
 
 Run sẽ `failed` và ghi `final_problems`. Đọc:
@@ -615,26 +708,57 @@ Xóa dòng `.orchestra` trong `.git/info/exclude` nếu không dùng nữa.
 
 ---
 
-## 15. Giới hạn hiện tại
+## 15. Test, CI và benchmark
 
-- Cùng một feature vẫn là chuỗi `dev → test → review`; song song chỉ có ý nghĩa khi có nhiều feature/module độc lập.
-- Worker auto-approve tool; kiểm soát quyền là hậu kiểm trên diff, chưa phải sandbox.
-- Token là ước lượng.
-- Chưa có lệnh `resume`; với run lỗi, lập plan bổ sung với `--base`.
-- Chưa có benchmark tích hợp; muốn so sánh 1 agent vs nhiều agent phải tự chạy và đo.
+### Test tự động
+
+Bộ test dùng `unittest` stdlib (không cần cài thêm gì, không gọi CLI AI thật):
+
+```bash
+python3 -m unittest discover -s ai-team/tests -v
+```
+
+Bao phủ: glob/scope/rule, kiểm tra diff (forbidden, scope, role, xóa file, secret), quota, ngân sách + chi phí, sandbox, scan secret, lock, quota fallback, chạy mock end-to-end, resume (có/không nhánh final).
+
+CI mẫu ở `.github/workflows/ai-team.yml` chạy `py_compile`, unit test và `orchestra.py scan` khi `ai-team/**` hoặc `orchestra.rules.json` thay đổi.
+
+### Benchmark 1 agent vs multi-agent
+
+```bash
+python3 ai-team/benchmark.py              # mock: đo overhead scheduler (0 token)
+python3 ai-team/benchmark.py --mode real  # gọi CLI thật (tốn token/quota)
+python3 ai-team/benchmark.py --json out.json
+```
+
+Fixture là một repo Python nhỏ (`calc.py` còn stub + test fail). Arm `single` giao 1 task lớn cho dev; arm `multi` chia `dev → tester → reviewer`. Mỗi arm chạy trên bản copy repo riêng cùng commit gốc.
+
+Mode `mock` chỉ cho biết chi phí scheduler/worktree/merge, **không** kết luận về chất lượng model. Mode `real` dùng `role_agents` trong `orchestra.rules.json` và cần CLI tương ứng trong PATH.
 
 ---
 
-## 16. Cấu trúc thư mục
+## 16. Giới hạn hiện tại
+
+- Cùng một feature vẫn là chuỗi `dev → test → review`; song song chỉ có ý nghĩa khi có nhiều feature/module độc lập.
+- Worker auto-approve tool; kiểm soát quyền là hậu kiểm trên diff + `scan`; `sandbox` chỉ là lớp bọc tùy chọn, chưa phải sandbox OS bật mặc định.
+- Token là ước lượng; chi phí chỉ chính xác khi CLI trả usage tách input/output và bạn khai đúng `budget.pricing`.
+- `resume` giữ task done theo nhánh; nếu nhiều task done chưa kịp gộp vào `final` và merge chéo xung đột, task xung đột sẽ được chạy lại.
+- Benchmark `real` chưa có số liệu chạy sẵn trong repo vì phụ thuộc quota/CLI từng máy; dùng lệnh ở mục 15 để tự đo.
+
+---
+
+## 17. Cấu trúc thư mục
 
 ```text
 ai-team/
-  orchestra.py        # scheduler: worktree, worker, rule, merge, report
+  orchestra.py        # scheduler: worktree, worker, rule, merge, report, resume, scan
   lead.sh             # gọi Lead cho repo hiện tại
   install.sh          # setup vào repo hiện tại hoặc copy sang repo khác
   mock_lead.py        # Lead giả để thử pipeline, 0 token
+  benchmark.py        # benchmark 1 agent vs multi-agent
   README.md
   .gitignore
+  tests/
+    test_orchestra.py # unit + end-to-end test bằng mock
   agents/
     lead.md           # chính sách của Lead
     worker.md         # bảng chỉ đường vai trò

@@ -10,10 +10,12 @@
                       [--budget-total N] [--per-task-max N] [--base REF] [--rules file]
   orchestra.py status [--run ID] [--wait 60]     # trạng thái lần chạy (mặc định: mới nhất)
   orchestra.py runs                              # liệt kê các lần chạy
+  orchestra.py resume [RUN] [--repo .] [--workers 3] [--agent X]  # chạy tiếp các task chưa xong
   orchestra.py report [--run ID]                 # dựng lại report.html từ status.json
   orchestra.py prune  [--run ID] [--branches] [--yes]   # dọn worktree cũ (mặc định chỉ liệt kê)
+  orchestra.py scan   [--repo .] [paths...]      # quét secret trong file track bởi git
 """
-import argparse, concurrent.futures as cf, copy, html, json, os, re, shutil, subprocess, sys, threading, time, traceback
+import argparse, concurrent.futures as cf, copy, html, json, os, re, shlex, shutil, subprocess, sys, threading, time, traceback
 from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent      # thư mục ai-team (chứa agents/, orchestra.py)
@@ -57,6 +59,11 @@ DEFAULT_RULES = {
             r"-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----",
             r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['\"][A-Za-z0-9_\-]{16,}['\"]",
             r"AKIA[0-9A-Z]{16}",
+            r"\bgh[pousr]_[A-Za-z0-9]{36}\b",
+            r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b",
+            r"\bAIza[0-9A-Za-z_-]{35}\b",
+            r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b",
+            r"(?i)aws_secret_access_key\s*[:=]\s*['\"]?[A-Za-z0-9/+=]{40}",
         ],
         # Vai trò GIỚI HẠN thêm scope của task (cả hai cùng phải thỏa, vai trò không bị scope ghi đè)
         "allowed_paths_by_role": {"tester": ["test/**", "tests/**", "**/__tests__/**", "**/*.test.*", "**/*_test.*"], "reviewer": []},
@@ -68,7 +75,14 @@ DEFAULT_RULES = {
         "bootstrap": "",              # chạy trong worktree mới TRƯỚC khi agent làm việc, vd "yarn install --immutable" (chuỗi hoặc danh sách)
         "must_pass": [],              # chạy SAU agent (và trên nhánh final). Phải là lệnh chạy test THẬT, đừng dùng --passWithNoTests/--onlyChanged
         "verify_final": True,         # chạy bootstrap + must_pass trên nhánh final sau khi merge
+        "ignore_globs": [],           # (tùy chọn) glob bỏ qua khi `scan` secret toàn repo
+        # Sandbox cho worker (mặc định tắt): "cmd" được ghép trước argv của CLI agent,
+        # vd "sandbox-exec -p ..." hoặc "bwrap ...". "strip_env" xóa biến môi trường khỏi tiến trình con.
+        "sandbox": {"cmd": "", "strip_env": [], "set_env": {}},
     },
+    # Agent dự phòng khi CLI hết quota: thử lần lượt, không thử lại chính agent đã hết quota.
+    # agents: danh sách dùng chung, hoặc {"dev": [...], "tester": [...], "reviewer": [...]}. [] = tắt.
+    "fallback": {"enabled": True, "agents": []},
     # Ngân sách token của MỖI lần chạy (cộng dồn mọi worker; token của lead KHÔNG được tính)
     "budget": {
         "max_tokens": 1000000,
@@ -79,6 +93,10 @@ DEFAULT_RULES = {
         "count_cache_read": False,
         "notify_cmd": "",             # chạy khi có cảnh báo; biến môi trường: TOKEN_MESSAGE, TOKEN_PCT, TOKEN_USED, TOKEN_MAX
         "quota_cmd": "",              # (tùy chọn) lệnh in ra % quota ngoài đã dùng (0-100)
+        # Giá ước tính để quy đổi token → tiền (mọi trường mặc định 0 = không tính).
+        # per_mtok_input/per_mtok_output dùng khi CLI trả usage tách input/output (vd claude JSON);
+        # per_mtok_blended dùng cho phần token chỉ có tổng (copilot/opencode/kiro...).
+        "pricing": {"currency": "USD", "per_mtok_input": 0, "per_mtok_output": 0, "per_mtok_blended": 0},
     },
     # Nhận diện CLI hết quota/giới hạn sử dụng (regex, không phân biệt hoa thường). [] = dùng bộ mặc định trong code.
     "quota_patterns": [],
@@ -168,9 +186,69 @@ def quota_line(rx, out):
         if rx.search(l): return l.strip()[:300]
     return "CLI báo hết quota / giới hạn sử dụng"
 
-def sh(cmd, cwd=None, shell=False, timeout=None):
-    r = subprocess.run(cmd, cwd=cwd, shell=shell, capture_output=True, text=True, errors="replace", timeout=timeout)
+def sh(cmd, cwd=None, shell=False, timeout=None, env=None):
+    r = subprocess.run(cmd, cwd=cwd, shell=shell, capture_output=True, text=True, errors="replace", timeout=timeout, env=env)
     return r.returncode, (r.stdout + r.stderr)
+
+# ---------- Sandbox tùy chọn: bọc argv worker + lọc biến môi trường ----------
+def sandbox_cfg(rules):
+    return (rules or {}).get("enforce", {}).get("sandbox") or {}
+
+def sandbox_argv(rules, argv):
+    """Ghép enforce.sandbox.cmd trước argv của CLI worker (nếu có cấu hình)."""
+    cmd = sandbox_cfg(rules).get("cmd")
+    return shlex.split(cmd) + list(argv) if cmd else list(argv)
+
+def worker_env(rules, base=None):
+    """Môi trường cho tiến trình worker: bỏ các biến trong strip_env, thêm set_env."""
+    c = sandbox_cfg(rules)
+    env = dict(os.environ if base is None else base)
+    for k in c.get("strip_env") or []:
+        env.pop(k, None)
+    for k, v in (c.get("set_env") or {}).items():
+        env[str(k)] = str(v)
+    return env if (c.get("strip_env") or c.get("set_env") or c.get("cmd")) else None
+
+# ---------- Quét secret trong file đã track ----------
+SECRET_SCAN_SKIP = re.compile(r"(^|/)(node_modules|\.git|\.yarn|vendor|Pods|build|dist)/|\.(lock|png|jpg|jpeg|gif|webp|pdf|zip|gz|tgz|jar|keystore|jks|p12|pem|so|dylib|dll|exe|ttf|woff2?)$", re.I)
+
+def secret_patterns(rules):
+    return [re.compile(p) for p in (rules or {}).get("enforce", {}).get("forbidden_content_regex", [])]
+
+def scan_secrets(repo, paths=None, rules=None):
+    """Quét nội dung các file track bởi git tìm secret. Trả về list {file, line, pattern}."""
+    repo = Path(repo)
+    if paths:
+        names = []
+        for p in paths:
+            pp = Path(p)
+            full = pp if pp.is_absolute() else repo / pp
+            if full.is_dir(): names += [str(f.relative_to(repo)) for f in full.rglob("*") if f.is_file()]
+            elif full.exists():
+                try: names.append(str(full.relative_to(repo)))
+                except ValueError: names.append(str(full))
+    else:
+        names = [x for x in sh(["git", "ls-files", "-z"], cwd=repo)[1].split("\0") if x]
+    ignore = (rules or {}).get("enforce", {}).get("ignore_globs", [])
+    pats = secret_patterns(rules)
+    hits = []
+    for n in names:
+        if SECRET_SCAN_SKIP.search(n) or (ignore and gmatch(n, ignore)): continue
+        f = repo / n
+        try:
+            data = f.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "\x00" in data: continue
+        for ln, line in enumerate(data.splitlines(), 1):
+            for p in pats:
+                if p.search(line):
+                    hits.append({"file": n, "line": ln, "pattern": p.pattern[:60], "text": line.strip()[:160]})
+                    break
+    return hits
+
+def format_scan_hits(hits):
+    return "\n".join(f"{h['file']}:{h['line']}: secret (khớp /{h['pattern']}.../) {h['text']}" for h in hits)
 
 # ---------- Rules ----------
 def glob_re(pat):
@@ -364,20 +442,48 @@ def parse_result(out, prompt, count_cache=False):
     if tok is not None: return "\n".join(keep), tok, True
     return out, (len(prompt) + len(out)) // 4, False
 
+def usage_split(out):
+    """Lấy (input_tokens, output_tokens) nếu CLI trả usage tách (vd claude JSON), ngược lại (None, None)."""
+    m = re.search(r"\{.*\}", out or "", re.S)
+    if m:
+        try: d = json.loads(m.group(0))
+        except ValueError: d = None
+        if isinstance(d, dict) and isinstance(d.get("usage"), dict):
+            u = d["usage"]
+            if "input_tokens" in u or "output_tokens" in u:
+                inp = int(u.get("input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+                return inp, int(u.get("output_tokens") or 0)
+    return None, None
+
+def token_cost(cfg, tokens, inp=None, outp=None):
+    """Quy đổi token → tiền theo budget.pricing. Trả về (cost, dùng_giá_tách?)."""
+    p = (cfg or {}).get("pricing") or {}
+    if inp is not None and outp is not None and (p.get("per_mtok_input") or p.get("per_mtok_output")):
+        return (inp * float(p.get("per_mtok_input") or 0) + outp * float(p.get("per_mtok_output") or 0)) / 1e6, True
+    rate = float(p.get("per_mtok_blended") or 0)
+    return (tokens * rate / 1e6, False) if rate else (0.0, False)
+
 class Budget:
     def __init__(self, cfg, run_dir):
         self.cfg, self.dir = cfg, run_dir
         self.max = int(cfg.get("max_tokens") or 0)
         self.used, self.exact, self.quota_pct = 0, True, 0.0
         self.per_task, self.alerts, self.fired = {}, [], set()
+        self.cost, self.cost_exact, self.cost_per_task = 0.0, True, {}
+        self.in_tok, self.out_tok = 0, 0
         self.lock = threading.RLock()
 
     def pct_used(self): return 100.0 * self.used / self.max if self.max else 0.0
 
-    def add(self, task, tokens, exact):
+    def add(self, task, tokens, exact, inp=None, outp=None):
         with self.lock:
             self.used += tokens; self.per_task[task] = self.per_task.get(task, 0) + tokens
             self.exact = self.exact and exact
+            if inp is not None: self.in_tok += inp
+            if outp is not None: self.out_tok += outp
+            c, split = token_cost(self.cfg, tokens, inp, outp)
+            self.cost += c; self.cost_per_task[task] = self.cost_per_task.get(task, 0.0) + c
+            self.cost_exact = self.cost_exact and (split or exact)
             if self.max: self._check("run", self.pct_used())
 
     def poll_quota(self):
@@ -420,8 +526,13 @@ class Budget:
 
     def snapshot(self):
         with self.lock:
+            p = self.cfg.get("pricing") or {}
+            has_price = any(float(p.get(k) or 0) for k in ("per_mtok_input", "per_mtok_output", "per_mtok_blended"))
             return {"max_tokens": self.max, "used": self.used, "pct_used": round(self.pct_used(), 1), "exact": self.exact,
-                    "quota_pct": self.quota_pct, "per_task": dict(self.per_task), "alerts": list(self.alerts)}
+                    "quota_pct": self.quota_pct, "per_task": dict(self.per_task), "alerts": list(self.alerts),
+                    "cost": round(self.cost, 4), "cost_currency": p.get("currency") or "USD",
+                    "cost_estimated": bool(has_price and not self.cost_exact), "cost_per_task": {k: round(v, 4) for k, v in self.cost_per_task.items()},
+                    **({"in_tokens": self.in_tok, "out_tokens": self.out_tok} if (self.in_tok or self.out_tok) else {})}
 
 # ---------- Plan: nạp, kiểm tra ----------
 def load_plan(path):
@@ -468,6 +579,15 @@ def validate_plan(plan, tasks, rules, default_agent, repo):
     for r_, ag_ in (rules.get("role_agents") or {}).items():
         if r_ not in roles: err.append(f"role_agents: vai trò '{r_}' không tồn tại (có: {', '.join(sorted(roles))})")
         if ag_ not in ADAPTERS: err.append(f"role_agents: agent '{ag_}' của vai trò '{r_}' không tồn tại (có: {', '.join(ADAPTERS)})")
+    fb = (rules.get("fallback") or {}).get("agents")
+    fb_list = list(fb.values()) if isinstance(fb, dict) else (list(fb) if isinstance(fb, list) else [])
+    for grp in fb_list:
+        for a_ in (grp if isinstance(grp, list) else [grp]):
+            if a_ not in ADAPTERS: err.append(f"fallback: agent '{a_}' không tồn tại (có: {', '.join(ADAPTERS)})")
+    sb = (rules.get("enforce") or {}).get("sandbox") or {}
+    if sb.get("cmd"):
+        try: shlex.split(sb["cmd"])
+        except ValueError as e: err.append(f"enforce.sandbox.cmd không hợp lệ: {e}")
     for i, t in tasks.items():
         if not isinstance(i, str) or not VALID_ID.match(i):
             err.append(f"id '{i}' không hợp lệ (chỉ chữ, số, _ và -, bắt đầu bằng chữ/số)"); continue
@@ -539,25 +659,41 @@ def render_report(run_dir):
     tasks = {t["id"]: {"role": "dev", "deps": [], "desc": "", **t} for t in plan["tasks"]}
     b = s.get("budget") or {}; st, note = effective_state(s)
     stmap = {i: t["status"] for i, t in s["tasks"].items()}
-    rows = "".join(f"<tr><td>{i}</td><td>{e(t['role'])}</td><td>{e(t.get('agent',''))}</td><td class={t['status']}>{t['status']}</td><td>{t.get('attempts','')}</td>"
-                   f"<td>{t.get('tokens', 0):,}</td><td>{e('; '.join(t.get('violations', [])))}</td><td>{e(t.get('summary',''))}</td></tr>"
+    show_cost = bool((b.get("cost") or 0) > 0)
+    def agent_cell(t):
+        ags = [t.get("agent", "")] + [f.get("to", "") for f in t.get("fallbacks", [])]
+        return " → ".join(dict.fromkeys(a for a in ags if a))
+    rows = "".join(f"<tr><td>{i}</td><td>{e(t['role'])}</td><td>{e(agent_cell(t))}</td><td class={t['status']}>{t['status']}</td><td>{t.get('attempts','')}</td>"
+                   f"<td>{t.get('tokens', 0):,}</td><td>{t.get('duration_s', '')}</td>"
+                   + (f"<td>{t.get('cost', 0):.2f}</td>" if show_cost else "")
+                   + f"<td>{e('; '.join(t.get('violations', [])))}</td><td>{e(t.get('summary',''))}</td></tr>"
                    for i, t in s["tasks"].items())
     alerts = "".join(f"<li>{e(x['time'])} {e(x['message'])}</li>" for x in b.get("alerts", [])) or "<li>(không có cảnh báo)</li>"
     probs = "".join(f"<li>{e(x)}</li>" for x in s.get("final_problems", []))
     hits = s.get("quota_hits") or []
-    quota = (f"<p class=quota><b>⚠ HẾT QUOTA — báo Lead:</b> agent hết hạn mức: {e(', '.join(sorted({h['agent'] for h in hits})))}."
-             f" Đổi agent trong <code>role_agents</code>/task rồi chạy lại các task bị chặn.</p><ul>"
-             + "".join(f"<li>{e(h['task'])} → <code>{e(h['agent'])}</code>: {e(h['line'])}</li>" for h in hits) + "</ul>") if hits else ""
+    blocked_hits = [h for h in hits if not h.get("fallback")]
+    if blocked_hits:
+        quota = (f"<p class=quota><b>⚠ HẾT QUOTA — báo Lead:</b> agent hết hạn mức: {e(', '.join(sorted({h['agent'] for h in blocked_hits})))}."
+                 f" Đổi agent trong <code>role_agents</code>/task rồi chạy lại các task bị chặn.</p><ul>"
+                 + "".join(f"<li>{e(h['task'])} → <code>{e(h['agent'])}</code>: {e(h['line'])}</li>" for h in hits) + "</ul>")
+    elif hits:
+        quota = ("<p><b>Quota:</b> có CLI hết hạn mức nhưng đã tự chuyển agent dự phòng:</p><ul>"
+                 + "".join(f"<li>{e(h['task'])}: <code>{e(h['agent'])}</code> → <code>{e(h['fallback'])}</code>: {e(h['line'])}</li>" for h in hits) + "</ul>")
+    else:
+        quota = ""
     cap = f"/{b['max_tokens']:,} ({b['pct_used']}%)" if b.get("max_tokens") else ""
+    cost_txt = (f" · Chi phí ước tính: {b.get('cost', 0):.2f} {e(b.get('cost_currency', 'USD'))}"
+                + (" (một phần là ước lượng)" if b.get("cost_estimated") else "")) if show_cost else ""
+    dur = f" · Thời gian: {s.get('elapsed_s', 0):.0f}s" if s.get("elapsed_s") is not None else ""
     (run_dir / "report.html").write_text(f"""<meta charset=utf-8><title>Orchestra</title>
 <style>body{{font:15px system-ui;max-width:1000px;margin:2em auto}}td,th{{border:1px solid #ccc;padding:6px;vertical-align:top}}
 table{{border-collapse:collapse;width:100%}}.done{{color:#2e7d32}}.failed{{color:#c62828}}.skipped{{color:#888}}.blocked{{color:#ef6c00}}
 p.quota{{color:#c62828;border:1px solid #c62828;padding:8px}}</style>
 <h2>{e(s['goal'])}</h2>{quota}<p><b>Kết quả:</b> {e(STATE_VI.get(st, st))} {e(note)}<br>Nhánh kết quả: <code>{e(str(s.get('branch') or '(không có)'))}</code></p>
 {('<p><b>Vấn đề khi gộp/kiểm tra nhánh final:</b></p><ul>' + probs + '</ul>') if probs else ''}
-<p><b>Token:</b> {b.get('used', 0):,}{cap}{'' if b.get('exact', True) else ' (một phần là ước lượng)'}</p><ul>{alerts}</ul>
+<p><b>Token:</b> {b.get('used', 0):,}{cap}{'' if b.get('exact', True) else ' (một phần là ước lượng)'}{cost_txt}{dur}</p><ul>{alerts}</ul>
 <pre class=mermaid>{mermaid(tasks, stmap)}</pre>
-<table><tr><th>Task<th>Vai trò<th>Agent<th>Trạng thái<th>Số lần<th>Token<th>Vi phạm rule (lần cuối)<th>Tóm tắt</tr>{rows}</table>
+<table><tr><th>Task<th>Vai trò<th>Agent<th>Trạng thái<th>Số lần<th>Token<th>Giây{'<th>Chi phí' if show_cost else ''}<th>Vi phạm rule (lần cuối)<th>Tóm tắt</tr>{rows}</table>
 <script type=module>import m from 'https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.esm.min.mjs';m.initialize({{startOnLoad:true}})</script>""", encoding="utf-8")
 
 # ---------- Run ----------
@@ -573,9 +709,21 @@ class Runner:
         self.final = None; self.final_problems = []; self.final_verify_failed = False
         self.finished = False; self.crashed = None; self.pid = os.getpid(); self.started = time.time()
         self.quota_rx = compile_quota(rules); self.quota_hits = []   # CLI báo hết quota → chặn task, báo Lead
+        self.t0 = {}                                                  # thời điểm bắt đầu từng task (đo duration)
 
     def branch(self, i): return f"orch/{self.tag}/{i}"
     def wt(self, i): return self.dir / "wt" / i
+
+    def fallback_candidates(self, t):
+        fb = self.rules.get("fallback") or {}
+        if fb.get("enabled") is False: return []
+        ags = fb.get("agents")
+        if isinstance(ags, dict): ags = ags.get(t["role"]) or []
+        return [a for a in (ags or []) if a in ADAPTERS]
+
+    def next_fallback(self, t, tried):
+        """Agent dự phòng kế tiếp khi CLI hiện tại hết quota (bỏ qua agent đã thử)."""
+        return next((a for a in self.fallback_candidates(t) if a not in tried), None)
 
     def prompt(self, t, feedback=""):
         deps = "\n".join(f"- {d}: {self.info[d]['summary']}" for d in t["deps"] if d in self.info) or "(không có)"
@@ -629,6 +777,7 @@ class Runner:
 
     def execute(self, t):
         i = t["id"]
+        with self.lock: self.t0[i] = time.time()
         try: st = self._execute(t)
         except Exception as e:  # mọi lỗi bất ngờ biến thành task failed, không làm sập cả run
             (self.dir / f"log-{i}.txt").open("a", encoding="utf-8").write("\n" + traceback.format_exc())
@@ -637,15 +786,18 @@ class Runner:
         except Exception as e: print(f"[WARN] dọn worktree {i} lỗi: {e}", flush=True)
         return st
 
-    def record_quota(self, i, agent, line, attempt):
-        """CLI hết quota/hạn mức: không retry cùng agent, ghi lại để `status` báo Lead đổi agent."""
+    def record_quota(self, i, agent, line, attempt, fallback=None):
+        """CLI hết quota/hạn mức: không retry cùng agent, ghi lại để `status` báo Lead."""
         rec = {"task": i, "agent": agent, "attempt": attempt, "line": line, "time": time.strftime("%H:%M:%S")}
+        if fallback: rec["fallback"] = fallback
         with self.lock: self.quota_hits.append(rec)
-        print(f"[QUOTA] ⚠ {i}: `{agent}` hết quota — {line[:120]}", flush=True)
-        print(f"        BÁO LEAD: đổi agent cho task/vai trò này (`role_agents` trong orchestra.rules.json "
-              f"hoặc \"agent\" trong task), nạp thêm quota/đăng nhập lại rồi chạy lại task {i}.", flush=True)
+        print(f"[QUOTA] ⚠ {i}: `{agent}` hết quota — {line[:120]}" + (f" → chuyển agent dự phòng `{fallback}`" if fallback else ""), flush=True)
+        if not fallback:
+            print(f"        BÁO LEAD: đổi agent cho task/vai trò này (`role_agents` trong orchestra.rules.json "
+                  f"hoặc \"agent\" trong task), nạp thêm quota/đăng nhập lại rồi chạy lại task {i}.", flush=True)
         with open(self.dir / "quota.log", "a", encoding="utf-8") as f:
-            f.write(f"{rec['time']} {i} agent={agent} attempt={attempt} {line}\n")
+            f.write(f"{rec['time']} {i} agent={agent} attempt={attempt} {line}"
+                    + (f" fallback={fallback}\n" if fallback else "\n"))
         return rec
 
     def _execute(self, t):
@@ -657,22 +809,33 @@ class Runner:
         try: w = self.prepare(t)
         except Exception as e: return self.finish(i, "failed", 0, str(e))
         must = self.rules.get("enforce", {}).get("must_pass", [])
-        for attempt in range(1, self.max_retries + 2):
+        tried, n_fb = {agent}, len(self.fallback_candidates(t))
+        for attempt in range(1, self.max_retries + 2 + n_fb):
             if attempt > 1 and (self.budget.task_over(i, t.get("max_tokens")) or self.budget.over()):
                 (self.dir / f"log-{i}.txt").write_text("\n".join(log), encoding="utf-8")
                 return self.finish(i, "failed", attempt - 1, "dừng retry vì vượt ngân sách token. Lỗi lần trước: " + feedback.strip()[-120:], viol)
             pr = self.prompt(t, feedback)
-            argv = ADAPTERS[agent](pr, i, self.rules, role=t["role"])
-            try: code, out = sh(argv, cwd=w, timeout=t.get("timeout", 1800))
+            argv = sandbox_argv(self.rules, ADAPTERS[agent](pr, i, self.rules, role=t["role"]))
+            try: code, out = sh(argv, cwd=w, timeout=t.get("timeout", 1800), env=worker_env(self.rules))
             except subprocess.TimeoutExpired: code, out = 124, "timeout"
             except FileNotFoundError: return self.finish(i, "failed", attempt, f"không tìm thấy CLI: {argv[0]}")
             if agent == "copilot": text, tok, exact = copilot_text(out), (len(pr) + len(out)) // 4, False
             else: text, tok, exact = parse_result(out, pr, self.rules.get("budget", {}).get("count_cache_read", False))
-            self.budget.add(i, tok, exact); self.budget.poll_quota()
+            inp, outp = usage_split(out)
+            self.budget.add(i, tok, exact, inp, outp); self.budget.poll_quota()
             log.append(f"--- attempt {attempt} agent={agent} exit={code} tokens={tok}{'' if exact else ' (ước lượng)'}\n{out}")
             if code != 0 and self.quota_rx.search(out or ""):
-                # Hết quota/hạn mức: retry cùng agent là vô ích, chặn task và báo Lead đổi agent.
-                q = self.record_quota(i, agent, quota_line(self.quota_rx, out), attempt)
+                # Hết quota/hạn mức: không thử lại cùng agent. Có agent dự phòng thì chuyển tiếp, không thì chặn & báo Lead.
+                line = quota_line(self.quota_rx, out)
+                nxt = self.next_fallback(t, tried)
+                q = self.record_quota(i, agent, line, attempt, fallback=nxt)
+                if nxt:
+                    with self.lock:
+                        self.info.setdefault(i, {}).setdefault("fallbacks", []).append(
+                            {"from": agent, "to": nxt, "attempt": attempt, "time": q["time"], "line": line[:160]})
+                    log.append(f"--- hết quota với `{agent}`, chuyển agent dự phòng `{nxt}`")
+                    tried.add(nxt); agent = nxt; self.info[i]["agent"] = agent
+                    continue
                 (self.dir / f"log-{i}.txt").write_text("\n".join(log), encoding="utf-8")
                 return self.finish(i, "blocked", attempt, f"HẾT QUOTA ({agent}): {q['line']}",
                                    quota={"agent": agent, "line": q["line"]})
@@ -705,9 +868,13 @@ class Runner:
     def finish(self, i, st, attempts, summary, viol=None, quota=None):
         with self.lock:
             self.status[i] = st; prev = self.info.get(i, {})
-            self.info[i] = {**prev, "attempts": attempts, "summary": summary, "violations": viol or [], "tokens": self.budget.per_task.get(i, 0)}
+            t0 = self.t0.get(i)
+            self.info[i] = {**prev, "attempts": attempts, "summary": summary, "violations": viol or [], "tokens": self.budget.per_task.get(i, 0),
+                            "duration_s": round(time.time() - t0, 1) if t0 else 0.0,
+                            "started_at": time.strftime("%H:%M:%S", time.localtime(t0)) if t0 else None}
+            if self.budget.cost_per_task.get(i): self.info[i]["cost"] = round(self.budget.cost_per_task[i], 4)
             if quota: self.info[i]["quota"] = quota
-        print(f"[{ {'done': 'OK ', 'blocked': 'BLK', 'skipped': 'SKP'}.get(st, 'ERR') }] {i} ({attempts} lần) {summary[:80]}", flush=True)
+        print(f"[{ {'done': 'OK ', 'blocked': 'BLK', 'skipped': 'SKP'}.get(st, 'ERR') }] {i} ({attempts} lần, {self.info[i]['duration_s']}s) {summary[:80]}", flush=True)
         self.write_status()
         return st
 
@@ -722,10 +889,12 @@ class Runner:
         """status.json: kênh để lead (hoặc người) theo dõi tiến độ. `finished` chỉ nghĩa là tiến trình đã dừng; kết quả nằm ở `state`."""
         with self.lock:
             data = {"goal": self.plan["goal"], "run": self.tag, "finished": self.finished, "state": self.compute_state(), "crashed": self.crashed,
-                    "pid": self.pid, "started": self.started, "updated": time.time(), "branch": self.final,
+                    "pid": self.pid, "started": self.started, "updated": time.time(), "elapsed_s": round(time.time() - self.started, 1),
+                    "base": self.base, "branch": self.final,
                     "final_problems": self.final_problems, "budget": self.budget.snapshot(), "quota_hits": list(self.quota_hits),
                     "tasks": {i: {"status": self.status[i], "role": t["role"], "log": str(self.dir / f"log-{i}.txt"), **self.info.get(i, {})}
                               for i, t in self.tasks.items()}}
+            if self.finished: data["finished_at"] = data["updated"]
             tmp = self.dir / "status.json.tmp"; tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(tmp, self.dir / "status.json")
 
@@ -961,33 +1130,49 @@ def cmd_check(a):
     print(f"Plan {'KHÔNG đạt' if bad else 'đạt'}{' (strict)' if a.strict else ''}: {len(tasks)} task, {len(err)} lỗi, {len(warn)} cảnh báo.")
     sys.exit(1 if bad else 0)
 
-def cmd_run(a):
-    plan, tasks, repo, rules, err, warn = _check_common(a)
-    if sh(["git", "rev-parse", "--git-dir"], cwd=repo)[0]: sys.exit(f"{repo} không phải git repo")
-    if a.budget_total: rules["budget"]["max_tokens"] = a.budget_total
-    if a.per_task_max: rules["budget"]["max_tokens_per_task"] = a.per_task_max
-    for w_ in warn + rule_warnings(rules, repo): print(f"[rules] ⚠ {w_}")
-    if err: sys.exit("plan lỗi, không chạy:\n" + "\n".join(f"  - {e}" for e in err))
-    if sh(["git", "rev-parse", "--verify", "-q", a.base + "^{commit}"], cwd=repo)[0]: sys.exit(f"--base không hợp lệ: {a.base}")
+# ---------- Khoá repo (một run một lúc) + chạy ----------
+def _lock_path(repo): return Path(repo) / ".orchestra" / "lock"
+
+def _lock_owner(repo):
+    try: d = json.loads(_lock_path(repo).read_text(encoding="utf-8"))
+    except Exception: return None
+    return d if isinstance(d, dict) and d.get("pid") and pid_alive(d["pid"]) and d.get("pid") != os.getpid() else None
+
+def _lock_check(repo):
+    cur = _lock_owner(repo)
+    if cur:
+        sys.exit(f"repo đang có run {cur.get('run')} (pid {cur['pid']}) — đợi xong hoặc dùng `status` trước khi chạy lần khác")
+    return cur
+
+def _lock_acquire(repo, tag):
+    (Path(repo) / ".orchestra").mkdir(exist_ok=True)
+    p = _lock_path(repo); p.write_text(json.dumps({"pid": os.getpid(), "run": tag, "started": time.time()}), encoding="utf-8")
+    return p
+
+def _lock_release(p, tag):
+    try:
+        d = json.loads(Path(p).read_text(encoding="utf-8"))
+        if d.get("run") == tag and d.get("pid") == os.getpid(): Path(p).unlink()
+    except Exception: pass
+
+def _new_run_dir(repo):
+    stamp = time.strftime("%Y%m%d-%H%M%S"); run_dir = Path(repo) / ".orchestra" / stamp; n = 1
+    while run_dir.exists(): n += 1; run_dir = Path(repo) / ".orchestra" / f"{stamp}-{n}"
+    run_dir.mkdir(parents=True)
+    return run_dir
+
+def _sanitize_exclude(repo):
     ex = Path(sh(["git", "rev-parse", "--git-path", "info/exclude"], cwd=repo)[1].strip())
-    ex = ex if ex.is_absolute() else repo / ex
+    ex = ex if ex.is_absolute() else Path(repo) / ex
     if ".orchestra" not in (ex.read_text(encoding="utf-8") if ex.exists() else ""):
         ex.parent.mkdir(parents=True, exist_ok=True); ex.open("a", encoding="utf-8").write("\n.orchestra\n")
-    if sh(["git", "status", "--porcelain"], cwd=repo)[1].strip(): sys.exit("repo còn thay đổi chưa commit, hãy commit trước")
-    if a.detach:  # chạy nền để agent gọi lệnh không bị timeout; theo dõi bằng `status`
-        (repo / ".orchestra").mkdir(exist_ok=True)
-        log = open(repo / ".orchestra" / "last.log", "w")
-        subprocess.Popen([sys.executable, str(Path(__file__).resolve())] + [x for x in sys.argv[1:] if x != "--detach"],
-                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        rel = Path(os.path.relpath(TOOL_DIR, repo)).as_posix()
-        print(f"Đã chạy nền. Theo dõi: {rel}/orchestra.py status --wait 60   (log: .orchestra/last.log)"); return
-    stamp = time.strftime("%Y%m%d-%H%M%S"); run_dir = repo / ".orchestra" / stamp; n = 1
-    while run_dir.exists(): n += 1; run_dir = repo / ".orchestra" / f"{stamp}-{n}"
-    run_dir.mkdir(parents=True)
+
+def _run_runner(run_dir, plan, tasks, rules, agent, workers, repo, base, keep):
+    """Ghi rules/plan, chạy Runner tới hết, in báo cáo và exit theo kết quả."""
     (run_dir / "rules.json").write_text(json.dumps(rules, ensure_ascii=False, indent=2), encoding="utf-8")  # lưu lại để audit
     (run_dir / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
     bud = Budget(rules.get("budget", {}), run_dir)
-    r = Runner(plan, tasks, a.agent, a.workers, run_dir, repo, rules, a.base, bud, a.keep_worktrees)
+    r = Runner(plan, tasks, agent, workers, run_dir, repo, rules, base, bud, keep)
     t0 = time.time()
     try:
         r.write_status(); r.final = r.run()
@@ -1001,14 +1186,110 @@ def cmd_run(a):
     nv = sum(1 for x in r.info.values() if x.get("violations")); nb = sum(s == "blocked" for s in r.status.values())
     print(f"\nKết quả: {STATE_VI[st]} - {ok}/{len(tasks)} task trong {time.time()-t0:.0f}s, {nv} task vi phạm rule, {nb} task BLOCKED. Nhánh: {r.final}\nBáo cáo: {run_dir/'report.html'}")
     for p_ in r.final_problems: print(f"  ⚠ {p_}")
-    if r.quota_hits:
-        ags = ", ".join(sorted({q["agent"] for q in r.quota_hits}))
-        print(f"\n⚠ HẾT QUOTA — BÁO LEAD: {len(r.quota_hits)} task không chạy được vì agent hết hạn mức ({ags})")
-        for q in r.quota_hits: print(f"  - {q['task']} [{q['agent']}]: {q['line'][:160]}")
+    blocked_q = [q for q in r.quota_hits if not q.get("fallback")]
+    if blocked_q:
+        ags = ", ".join(sorted({q["agent"] for q in blocked_q}))
+        print(f"\n⚠ HẾT QUOTA — BÁO LEAD: {len(blocked_q)} task không chạy được vì agent hết hạn mức ({ags})")
+        for q in r.quota_hits: print(f"  - {q['task']} [{q['agent']}]"
+                                    + (f" → dự phòng `{q['fallback']}`" if q.get("fallback") else "") + f": {q['line'][:160]}")
         print(f"  → Lead: đổi `role_agents` (hoặc ghi \"agent\" trong task) sang CLI còn quota, hoặc nạp thêm quota/"
-              f"đăng nhập lại; rồi chạy lại plan chỉ gồm các task bị chặn với --base {r.final or 'HEAD'}.")
-    sn = bud.snapshot(); print("Token: " + f"{sn['used']:,}" + (f"/{sn['max_tokens']:,} ({sn['pct_used']}%)" if sn["max_tokens"] else "") + ("" if sn["exact"] else " (một phần là ước lượng)"))
+              f"đăng nhập lại; rồi `resume {run_dir.name}` (hoặc chạy lại plan với --base {r.final or r.base}).")
+    elif r.quota_hits:
+        print(f"\nℹ {len(r.quota_hits)} lần CLI hết quota đã được agent dự phòng xử lý tiếp.")
+    sn = bud.snapshot(); print("Token: " + f"{sn['used']:,}" + (f"/{sn['max_tokens']:,} ({sn['pct_used']}%)" if sn["max_tokens"] else "") + ("" if sn["exact"] else " (một phần là ước lượng)")
+                               + (f" · chi phí ~{sn['cost']:.2f} {sn['cost_currency']}" if sn.get("cost") else ""))
     sys.exit(0 if st == "done" else 1)
+
+def cmd_run(a):
+    plan, tasks, repo, rules, err, warn = _check_common(a)
+    if sh(["git", "rev-parse", "--git-dir"], cwd=repo)[0]: sys.exit(f"{repo} không phải git repo")
+    if a.budget_total: rules["budget"]["max_tokens"] = a.budget_total
+    if a.per_task_max: rules["budget"]["max_tokens_per_task"] = a.per_task_max
+    for w_ in warn + rule_warnings(rules, repo): print(f"[rules] ⚠ {w_}")
+    if err: sys.exit("plan lỗi, không chạy:\n" + "\n".join(f"  - {e}" for e in err))
+    if sh(["git", "rev-parse", "--verify", "-q", a.base + "^{commit}"], cwd=repo)[0]: sys.exit(f"--base không hợp lệ: {a.base}")
+    _sanitize_exclude(repo)
+    if sh(["git", "status", "--porcelain"], cwd=repo)[1].strip(): sys.exit("repo còn thay đổi chưa commit, hãy commit trước")
+    if a.detach:  # chạy nền để agent gọi lệnh không bị timeout; theo dõi bằng `status`
+        (repo / ".orchestra").mkdir(exist_ok=True)
+        log = open(repo / ".orchestra" / "last.log", "w")
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve())] + [x for x in sys.argv[1:] if x != "--detach"],
+                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        rel = Path(os.path.relpath(TOOL_DIR, repo)).as_posix()
+        print(f"Đã chạy nền. Theo dõi: {rel}/orchestra.py status --wait 60   (log: .orchestra/last.log)"); return
+    _lock_check(repo)
+    base_sha = sh(["git", "rev-parse", "--verify", a.base + "^{commit}"], cwd=repo)[1].strip()
+    run_dir = _new_run_dir(repo)
+    lp = _lock_acquire(repo, run_dir.name)
+    try: _run_runner(run_dir, plan, tasks, rules, a.agent, a.workers, repo, base_sha, a.keep_worktrees)
+    finally: _lock_release(lp, run_dir.name)
+
+def _seed_base(repo, old_tag, done_ids, base, run_dir, tasks):
+    """Gộp các nhánh done của run cũ (khi chưa có nhánh final) thành base mới. Trả về (base_mới, done_cần_chạy_lại)."""
+    w = run_dir / "wt" / "_seed"; branch = f"orch/{run_dir.name}/seed"
+    code, out = sh(["git", "worktree", "add", "-b", branch, str(w), base], cwd=repo)
+    if code: return base, list(done_ids)
+    ok = []
+    for i in done_ids:
+        br = f"orch/{old_tag}/{i}"
+        if sh(["git", "rev-parse", "--verify", "-q", br], cwd=repo)[0]: continue
+        c2, _ = sh(["git", "merge", "--no-edit", br], cwd=w)
+        if c2:
+            sh(["git", "merge", "--abort"], cwd=w)
+            print(f"[resume] không gộp được {br} (task {i}), sẽ chạy lại")
+            continue
+        ok.append(i)
+    sh(["git", "worktree", "remove", "--force", str(w)], cwd=repo)
+    if w.exists(): shutil.rmtree(w, ignore_errors=True)
+    sh(["git", "worktree", "prune"], cwd=repo)
+    if not ok: return base, list(done_ids)
+    return branch, [i for i in done_ids if i not in ok]
+
+def cmd_resume(a):
+    repo = Path(a.repo).resolve()
+    if sh(["git", "rev-parse", "--git-dir"], cwd=repo)[0]: sys.exit(f"{repo} không phải git repo")
+    _lock_check(repo)
+    runs = [d for d in _runs(repo) if (d / "status.json").exists() and (d / "plan.json").exists()]
+    if a.run: runs = [d for d in runs if d.name == a.run]
+    else:
+        runs = [d for d in runs if effective_state(json.loads((d / "status.json").read_text(encoding="utf-8")))[0] != "done"]
+    if not runs: sys.exit("không có run nào cần resume" + (f" (tên {a.run})" if a.run else ""))
+    old = runs[-1]; s = json.loads((old / "status.json").read_text(encoding="utf-8"))
+    st, note = effective_state(s)
+    if not s.get("finished") and st == "running":
+        sys.exit(f"run {old.name} vẫn đang chạy (pid {s.get('pid')}) — chờ xong rồi hãy resume ({note})" if note else f"run {old.name} vẫn đang chạy")
+    rules = load_rules(a.rules, repo)
+    for w_ in rule_warnings(rules, repo): print(f"[rules] ⚠ {w_}")
+    plan_old = json.loads((old / "plan.json").read_text(encoding="utf-8"))
+    tasks_old = {t["id"]: t for t in plan_old["tasks"]}
+    s_tasks = s.get("tasks") or {}
+    done_ids = [i for i in topo_order(tasks_old) if s_tasks.get(i, {}).get("status") == "done"]
+    base, final_br = s.get("base"), s.get("branch")
+    have_final = bool(final_br) and sh(["git", "rev-parse", "--verify", "-q", final_br], cwd=repo)[0] == 0
+    if have_final: base = final_br
+    elif not base: sys.exit(f"run {old.name} không lưu `base` và chưa có nhánh final — không resume được; chạy lại plan với --base HEAD")
+    if sh(["git", "status", "--porcelain"], cwd=repo)[1].strip(): sys.exit("repo còn thay đổi chưa commit, hãy commit trước")
+    run_dir = _new_run_dir(repo); lp = _lock_acquire(repo, run_dir.name)
+    try:
+        rerun_done = []
+        if not have_final and done_ids:
+            base, rerun_done = _seed_base(repo, old.name, done_ids, base, run_dir, tasks_old)
+        kept = set(done_ids) - set(rerun_done)
+        remaining = [copy.deepcopy(t) for t in plan_old["tasks"] if t["id"] not in kept]
+        rem_ids = {t["id"] for t in remaining}
+        for t in remaining: t["deps"] = [d for d in t.get("deps", []) if d in rem_ids]
+        if not remaining:
+            print(f"Run {old.name}: tất cả task đã done, không còn gì để resume."); sys.exit(0)
+        plan = {"goal": plan_old.get("goal", ""), "max_retries": plan_old.get("max_retries", 2), "tasks": remaining}
+        tasks = {t["id"]: t for t in remaining}
+        agent = a.agent or os.environ.get("ORCHESTRA_AGENT", "copilot")
+        err, warn = validate_plan(plan, tasks, rules, agent, repo)
+        for w_ in warn: print(f"[rules] ⚠ {w_}")
+        if err: sys.exit("plan resume lỗi:\n" + "\n".join(f"  - {e}" for e in err))
+        print(f"[resume] từ run {old.name} ({STATE_VI.get(st, st)}) → run {run_dir.name}: giữ {len(kept)} task done, "
+              f"chạy tiếp {len(remaining)} task ({', '.join(t['id'] for t in remaining)}), base={base}")
+        _run_runner(run_dir, plan, tasks, rules, agent, a.workers, repo, base, a.keep_worktrees)
+    finally: _lock_release(lp, run_dir.name)
 
 def _runs(repo): return sorted(d for d in (Path(repo).resolve() / ".orchestra").glob("20*") if d.is_dir())
 
@@ -1022,24 +1303,34 @@ def cmd_status(a):
         if s.get("finished") or st == "crashed" or time.time() >= end: break
         time.sleep(2)
     stopped = s.get("finished") or st == "crashed"
-    print(f"Run {s['run']}: {'ĐÃ DỪNG' if stopped else 'ĐANG CHẠY'} | kết quả: {STATE_VI.get(st, st)} | nhánh kết quả: {s['branch']}")
+    te = f" | thời gian: {s.get('elapsed_s', 0):.0f}s" if s.get("elapsed_s") is not None else ""
+    print(f"Run {s['run']}: {'ĐÃ DỪNG' if stopped else 'ĐANG CHẠY'} | kết quả: {STATE_VI.get(st, st)} | nhánh kết quả: {s['branch']}{te}")
     if note: print(f"  ⚠ {note}")
     if s.get("crashed"): print(f"  ⚠ crash: {s['crashed']}")
     for p_ in s.get("final_problems", []): print(f"  ⚠ {p_}")
     hits = s.get("quota_hits") or []
-    if hits:
-        print(f"  ⚠ HẾT QUOTA ({len(hits)} task) — BÁO LEAD: agent hết hạn mức: {', '.join(sorted({h['agent'] for h in hits}))}")
-        for h in hits: print(f"     - {h['task']} → `{h['agent']}`: {h['line'][:140]}")
-        print("     → đổi agent trong `role_agents`/task rồi chạy lại các task bị chặn (không retry cùng agent).")
+    blocked_hits = [h for h in hits if not h.get("fallback")]
+    if blocked_hits:
+        print(f"  ⚠ HẾT QUOTA ({len(blocked_hits)} task) — BÁO LEAD: agent hết hạn mức: {', '.join(sorted({h['agent'] for h in blocked_hits}))}")
+        for h in hits: print(f"     - {h['task']} → `{h['agent']}`"
+                             + (f" (→ dự phòng `{h['fallback']}`)" if h.get("fallback") else "") + f": {h['line'][:140]}")
+        print("     → đổi agent trong `role_agents`/task rồi `resume` (không retry cùng agent).")
+    elif hits:
+        print(f"  ℹ Quota: {len(hits)} lần hết hạn mức đã được agent dự phòng xử lý tiếp: "
+              + ", ".join(f"{h['task']} {h['agent']}→{h['fallback']}" for h in hits))
     bg = s.get("budget") or {}
     if bg:
         cap = f"/{bg['max_tokens']:,} ({bg['pct_used']}%)" if bg.get("max_tokens") else ""
         q = f" | quota ngoài: {bg['quota_pct']:.0f}%" if bg.get("quota_pct") else ""
-        print(f"Token: {bg['used']:,}{cap}{'' if bg.get('exact', True) else ' (một phần là ước lượng)'}{q}")
+        cost = f" | chi phí ~{bg['cost']:.2f} {bg.get('cost_currency','USD')}" if bg.get("cost") else ""
+        print(f"Token: {bg['used']:,}{cap}{'' if bg.get('exact', True) else ' (một phần là ước lượng)'}{q}{cost}")
         for al in bg.get("alerts", []): print(f"  ⚠ {al['time']} {al['message']}")
     for i, t in s["tasks"].items():
         v = f" | VI PHẠM: {'; '.join(t['violations'])}" if t.get("violations") else ""
-        print(f"  {t['status']:8} {i} [{t['role']}/{t.get('agent','?')}] {t.get('summary','')[:120]}{v} | {t.get('tokens', 0):,} tok | log: {t['log']}")
+        fb = "".join(f" → dự phòng `{x['to']}`" for x in t.get("fallbacks", []))
+        dur = f" | {t.get('duration_s', 0)}s" if t.get("duration_s") is not None else ""
+        cost = f" | {t['cost']:.2f} {bg.get('cost_currency', 'USD')}" if t.get("cost") else ""
+        print(f"  {t['status']:8} {i} [{t['role']}/{t.get('agent','?')}]{fb} {t.get('summary','')[:120]}{v} | {t.get('tokens', 0):,} tok{cost}{dur} | log: {t['log']}")
 
 def cmd_runs(a):
     rs = _runs(a.repo)
@@ -1051,7 +1342,8 @@ def cmd_runs(a):
         done = sum(1 for t in s["tasks"].values() if t["status"] == "done"); wt = d / "wt"
         left = " | còn worktree (dùng prune)" if wt.exists() and any(wt.iterdir()) else ""
         q = " | HẾT QUOTA: " + ", ".join(sorted({h["agent"] for h in s.get("quota_hits") or []})) if s.get("quota_hits") else ""
-        print(f"{d.name}  {STATE_VI.get(st, st):<12} {done}/{len(s['tasks'])} task | token {s.get('budget', {}).get('used', 0):,} | nhánh {s.get('branch')}{left}{q}{' | ' + note if note else ''}")
+        te = f" | {s.get('elapsed_s', 0):.0f}s" if s.get("elapsed_s") is not None else ""
+        print(f"{d.name}  {STATE_VI.get(st, st):<12} {done}/{len(s['tasks'])} task | token {s.get('budget', {}).get('used', 0):,}{te} | nhánh {s.get('branch')}{left}{q}{' | ' + note if note else ''}")
 
 def cmd_report(a):
     runs = [d for d in _runs(a.repo) if (d / "status.json").exists()]
@@ -1082,6 +1374,16 @@ def cmd_prune(a):
     if a.yes: sh(["git", "worktree", "prune"], cwd=repo); print(f"Đã dọn ~{freed/1024:.0f} MB.")
     else: print(f"(xem trước ~{freed/1024:.0f} MB; thêm --yes để thực sự dọn)")
 
+def cmd_scan(a):
+    repo = Path(a.repo).resolve()
+    rules = load_rules(a.rules, repo)
+    hits = scan_secrets(repo, a.paths or None, rules)
+    if hits:
+        print(format_scan_hits(hits))
+        print(f"⚠ Tìm thấy {len(hits)} dòng có secret — hãy xoá/đổi khoá và thêm file vào .gitignore trước khi commit.")
+        sys.exit(1)
+    print("Không phát hiện secret" + (" trong các đường dẫn đã chỉ định." if a.paths else " trong file git track."))
+
 def main():
     dflt = os.environ.get("ORCHESTRA_AGENT", "copilot")
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1107,6 +1409,11 @@ def main():
     x = s.add_parser("report"); x.add_argument("--repo", default="."); x.add_argument("--run"); x.set_defaults(f=cmd_report)
     x = s.add_parser("prune"); x.add_argument("--repo", default="."); x.add_argument("--run"); x.add_argument("--yes", action="store_true")
     x.add_argument("--branches", action="store_true", help="xóa cả nhánh orch/<run>/* đã merge"); x.add_argument("--force-branches", action="store_true", help="xóa cả nhánh CHƯA merge (mất công việc)"); x.set_defaults(f=cmd_prune)
+    x = s.add_parser("resume"); x.add_argument("run", nargs="?", help="tên run cần chạy tiếp (mặc định: run chưa done gần nhất)")
+    x.add_argument("--repo", default="."); x.add_argument("--rules"); x.add_argument("--agent", default=None, choices=ADAPTERS)
+    x.add_argument("--workers", type=int, default=3); x.add_argument("--keep-worktrees", action="store_true"); x.set_defaults(f=cmd_resume)
+    x = s.add_parser("scan"); x.add_argument("paths", nargs="*", help="file/thư mục cần quét (mặc định: mọi file git track)")
+    x.add_argument("--repo", default="."); x.add_argument("--rules"); x.set_defaults(f=cmd_scan)
     a = p.parse_args(); a.f(a)
 
 if __name__ == "__main__": main()

@@ -35,7 +35,7 @@ if [ -n "$INTO" ]; then
     find "$DEST" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
     find "$DEST" -name '*.pyc' -delete 2>/dev/null || true
   fi
-  chmod 755 "$DEST/lead.sh" "$DEST/orchestra.py" "$DEST/mock_lead.py" 2>/dev/null || true
+  chmod 755 "$DEST/lead.sh" "$DEST/orchestra.py" "$DEST/mock_lead.py" "$DEST/benchmark.py" 2>/dev/null || true
   [ -e "$INTO/lead.sh" ] || ln -s ai-team/lead.sh "$INTO/lead.sh"
   exec python3 "$DEST/orchestra.py" install --repo "$INTO" "${PASS[@]+"${PASS[@]}"}"
 fi
